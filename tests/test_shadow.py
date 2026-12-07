@@ -256,6 +256,49 @@ class OperationalV2ApiTests(unittest.TestCase):
             response = self.post([{**flows[0], "flow_id": "login2"}])
         self.assertEqual(response.json()["labels"]["BRUTE_FORCE"], 1)
 
+    def test_repeated_failed_ssh_logins_are_raised_to_brute_force_on_any_port(self):
+        # As on the baseline-v3 S2 drill: sshd on 2222, the model calls every guess BENIGN.
+        flows = [{**v2_flow(f"g{n}", port=2222), "ssh_failed_logins_from_source": n} for n in (1, 2, 3, 4)]
+        flows += [{**v2_flow("won", port=2222), "ssh_auth_success": True, "ssh_failed_logins_from_source": 4},
+                  {**v2_flow("operator"), "ssh_auth_success": True},
+                  {**v2_flow("typo"), "ssh_auth_success": True, "ssh_failed_logins_from_source": 1},
+                  {**v2_flow("cold", warm=False), "ssh_failed_logins_from_source": 9}]
+        labels = {"g1": "BENIGN", "g2": "BENIGN", "g3": "BENIGN", "g4": "BRUTE_FORCE", "won": "BENIGN",
+                  "operator": "BRUTE_FORCE", "typo": "BENIGN"}
+        predictions = [ShadowPrediction(fid, label, 0.9, "classified", None) for fid, label in labels.items()]
+        with patch.object(self.tree, "classify", return_value=predictions), \
+                self.assertLogs("app.main", "WARNING") as logs:
+            response = self.post(flows)
+        self.assertEqual(response.status_code, 200, response.text)
+        events = {e["flow_id"]: e for e in self.client.get("/api/internal/events", headers=self.headers).json()}
+        self.assertEqual({fid: events[fid]["predicted_label"] for fid in events},
+                         {"g1": "BENIGN", "g2": "BENIGN", "g3": "BRUTE_FORCE", "g4": "BRUTE_FORCE",
+                          "won": "BRUTE_FORCE", "operator": "BENIGN", "typo": "BENIGN", "cold": "UNVALIDATED"})
+        tree_id = self.tree.model_id
+        self.assertEqual(self.model_ids(), {
+            "g1": tree_id, "g2": tree_id, "g3": f"{tree_id}+ssh-failed-auth-rule",
+            "g4": tree_id,  # The model already said BRUTE_FORCE; nothing changed.
+            "won": f"{tree_id}+ssh-guess-success-rule", "operator": f"{tree_id}+ssh-auth-rule", "typo": tree_id,
+            "cold": None})
+        self.assertEqual(events["g3"]["confidence"], 1.0)
+        self.assertTrue(any("Raised BRUTE_FORCE over BENIGN (0.900) on 3 failed SSH logins" in line
+                            for line in logs.output))
+        # Off, the model's labels stand and every successful login is cleared again.
+        replay = [{**flow, "flow_id": f"off-{flow['flow_id']}"} for flow in flows if flow["flow_id"] in ("g3", "won")]
+        off = [ShadowPrediction("off-g3", "BENIGN", 0.9, "classified", None),
+               ShadowPrediction("off-won", "BRUTE_FORCE", 0.9, "classified", None)]
+        with patch.object(main, "settings", replace(main.settings, ssh_failed_auth_threshold=0)), \
+                patch.object(self.tree, "classify", return_value=off), self.assertLogs("app.main", "WARNING"):
+            response = self.post(replay)
+        self.assertEqual(response.json()["labels"]["BENIGN"], 2)
+
+    def test_failed_login_count_is_validated(self):
+        flow = v2_flow("x")
+        for bad in (0, -1, 1_000_001, "three", 2.5):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                FlowBatchRequest.model_validate({"source": "s", "features_v2_contract": CONTRACT_ID,
+                                                 "flows": [{**flow, "ssh_failed_logins_from_source": bad}]})
+
     def test_botnet_predictions_are_unvalidated_and_lone_syns_still_benign(self):
         syn = {**CONN, "conn_state": "S0", "history": "S", "orig_pkts": 1, "orig_ip_bytes": 60, "resp_pkts": 0,
                "resp_ip_bytes": 0, "orig_bytes": 0, "resp_bytes": 0, "duration": None}

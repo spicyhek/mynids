@@ -5,6 +5,20 @@ The app follows [Semantic Versioning](https://semver.org/); README.md (Versionin
 rules to the merged pull requests in order, and are not tagged. Pull requests that changed only CI, docs or
 training tools (#1, #2, #11, #13, #16) are not listed.
 
+## 2.1.0 (unreleased)
+
+- SSH guessing is detected on any port. The model ties BRUTE_FORCE to port 22: on the baseline-v3 reserved drill
+  with sshd on 2222 it labeled all 370 guessing connections BENIGN. With `NIDS_SSH_LOG_PATH` set, the converter
+  now also counts failed SSH logins per source over 10 minutes from Zeek's `ssh.log` (`auth_success` false) and
+  sends `ssh_failed_logins_from_source` on those flows. New escalation rule: once a source has
+  `NIDS_SSH_FAILED_AUTH_THRESHOLD` failures (default 3, 0 = off), its failed logins are stored as BRUTE_FORCE with
+  `model_id` `<v2 id>+ssh-failed-auth-rule`, whatever the model said.
+- A successful SSH login after that many failures from its source (the guessed password) is no longer cleared by
+  the ssh-auth rule; it is stored as BRUTE_FORCE with `+ssh-guess-success-rule`. The operator's own logins have
+  no failures before them and are cleared as before.
+- Minor: the new ingest field is optional, and an older server's 422 makes the converter resend without the SSH
+  fields, as for `ssh_auth_success`. Deploy the app before the converter.
+
 ## 2.0.0 (unreleased)
 
 - The Keras model is removed. It had not labeled flows since v2 became operational (2026-11-08), but it still ran

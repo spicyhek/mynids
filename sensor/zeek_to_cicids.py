@@ -86,7 +86,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--ssh-log-path", default=os.getenv("NIDS_SSH_LOG_PATH") or None,
-        help="Zeek ssh.log; flows of successful SSH logins carry ssh_auth_success (sensor/ssh_auth.py). Off when unset.",
+        help="Zeek ssh.log; flows carry ssh_auth_success and ssh_failed_logins_from_source (sensor/ssh_auth.py). "
+             "Off when unset.",
     )
     parser.add_argument(
         "--web-probe-endpoint", default=os.getenv("NIDS_WEB_PROBE_ENDPOINT") or None,
@@ -411,9 +412,15 @@ def without_v2(flows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def without_ssh_auth(flows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    from sensor.ssh_auth import FIELD
+    from sensor.ssh_auth import FIELDS
 
-    return [{key: value for key, value in flow.items() if key != FIELD} for flow in flows]
+    return [{key: value for key, value in flow.items() if key not in FIELDS} for flow in flows]
+
+
+def has_ssh_auth(flows: list[dict[str, Any]]) -> bool:
+    from sensor.ssh_auth import FIELDS
+
+    return any(field in flow for flow in flows for field in FIELDS)
 
 
 def send_payload(endpoint: str, token: str, source_name: str, flows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -468,9 +475,10 @@ def deliver(endpoint: str, token: str, source: str, flows: list[dict], state_fil
     except error.HTTPError as exc:
         if exc.code not in (409, 413, 422):
             raise
-        if exc.code == 422 and any("ssh_auth_success" in flow for flow in flows):
-            # A server older than the SSH login flag rejects it; the flows matter more than the flag.
-            print("Ingest rejected ssh_auth_success; resending this batch without it.", file=sys.stderr, flush=True)
+        if exc.code == 422 and has_ssh_auth(flows):
+            # A server older than the SSH login fields rejects them; the flows matter more than the fields.
+            print("Ingest rejected the SSH login fields; resending this batch without them.", file=sys.stderr,
+                  flush=True)
             return deliver(endpoint, token, source, without_ssh_auth(flows), state_file)
         if exc.code == 422 and any("features_v2" in flow for flow in flows):
             # A server without shadow support rejects the extra fields; never lose v1 flows for them.
@@ -640,7 +648,7 @@ def main() -> int:
                       batch_size=args.batch_size, convert=probe_event, send=deliver_probes)
     ssh = ssh_index = None
     if args.ssh_log_path:
-        from sensor.ssh_auth import SshAuthIndex, successful_login_uid
+        from sensor.ssh_auth import SshAuthIndex, login_result
 
         ssh_index = SshAuthIndex()
         # The index lives in memory, so every start rebuilds it from the current ssh.log rather than resuming.
@@ -648,7 +656,7 @@ def main() -> int:
         for stale in (ssh_state, ssh_state.with_suffix(ssh_state.suffix + ".pending.json")):
             stale.unlink(missing_ok=True)
         ssh = dict(log_path=Path(args.ssh_log_path), endpoint="ssh-auth-index", state_file=ssh_state,
-                   source_name=source_name, token="", batch_size=args.batch_size, convert=successful_login_uid,
+                   source_name=source_name, token="", batch_size=args.batch_size, convert=login_result,
                    send=ssh_index.deliver)
     while True:
         if ssh is not None:

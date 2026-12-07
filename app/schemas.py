@@ -19,6 +19,9 @@ class FlowRecord(BaseModel):
     window_degraded: bool | None = None
     # Sent only for connections whose SSH login Zeek saw succeed (sensor/ssh_auth.py).
     ssh_auth_success: bool | None = None
+    # Sent for a failed SSH login, or a successful one after failures: the failed logins from the same source in
+    # the sensor's trailing window, the failed one itself included (sensor/ssh_auth.py).
+    ssh_failed_logins_from_source: int | None = Field(default=None, ge=1, le=1_000_000)
 
     _validate_time = field_validator("event_time")(validate_event_time)
     _validate_features = field_validator("features", mode="before")(validate_features)

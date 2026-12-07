@@ -7,7 +7,8 @@ import os
 import unittest
 from unittest.mock import patch
 
-from app.alert_rules import is_lone_refused_attempt, is_lone_unanswered_syn, is_routine_icmpv6
+from app.alert_rules import (SSH_FAILED_AUTH_RULE_ID, SSH_GUESS_SUCCESS_RULE_ID, is_lone_refused_attempt,
+                             is_lone_unanswered_syn, is_routine_icmpv6, ssh_guessing_rule)
 from app.config import Settings
 from sensor.zeek_features_v2 import Extractor
 from sensor.zeek_to_cicids import conn_record_to_flow
@@ -60,6 +61,22 @@ class LoneUnansweredSynTests(unittest.TestCase):
     def test_setting_must_be_true_or_false(self):
         with self.assertRaisesRegex(ValueError, "NIDS_SUPPRESS_LONE_UNANSWERED_SYN"):
             replace(Settings(), suppress_lone_unanswered_syn="yes")
+
+    def test_ssh_guessing_rule_and_its_threshold(self):
+        self.assertEqual(Settings().ssh_failed_auth_threshold, 3)
+        for bad in (-1, 1_000_001):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "NIDS_SSH_FAILED_AUTH_THRESHOLD"):
+                replace(Settings(), ssh_failed_auth_threshold=bad)
+        cases = [({"ssh_failed_logins_from_source": 3}, 3, SSH_FAILED_AUTH_RULE_ID),
+                 ({"ssh_failed_logins_from_source": 2}, 3, None),
+                 ({"ssh_failed_logins_from_source": 3, "ssh_auth_success": True}, 3, SSH_GUESS_SUCCESS_RULE_ID),
+                 ({"ssh_auth_success": True}, 3, None),
+                 ({"ssh_failed_logins_from_source": 50}, 0, None),
+                 ({"ssh_failed_logins_from_source": True}, 1, None),
+                 ({}, 1, None)]
+        for flow, threshold, expected in cases:
+            with self.subTest(flow=flow, threshold=threshold):
+                self.assertEqual(ssh_guessing_rule(flow, threshold), expected)
 
     def test_botnet_setting_is_validated_and_removed_keras_modes_are_refused(self):
         with self.assertRaisesRegex(ValueError, "NIDS_BOTNET_ALERTS"):

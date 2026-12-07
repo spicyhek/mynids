@@ -17,7 +17,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app.alert_rules import (BOTNET_REASON, ICMPV6_RULE_ID, LONE_SYN_RULE_ID, NO_V2_FEATURES_REASON,
                              REFUSED_RULE_ID, SSH_AUTH_RULE_ID, V2_UNAVAILABLE_REASON, is_authenticated_ssh,
-                             is_lone_refused_attempt, is_lone_unanswered_syn, is_routine_icmpv6)
+                             is_lone_refused_attempt, is_lone_unanswered_syn, is_routine_icmpv6,
+                             ssh_guessing_rule)
 from app.config import settings
 from app.flow_rows import load_feature_order, unlabeled_rows
 from app.limits import IngestBodyLimit
@@ -203,6 +204,7 @@ def ingest_flows(payload: FlowBatchRequest, store: StatsStore = Depends(get_stor
         raise HTTPException(422, str(exc)) from exc
     decided = _v2_decisions(payload, flows)
     suppressed = _apply_alert_rules(payload.source, flows, decided)
+    suppressed.update(_apply_ssh_guessing(payload.source, flows, decided))  # Raises; runs after the clearing.
     icmpv6_cleared = _validate_routine_icmpv6(flows, decided)
     _demote_botnet(decided)  # After the alert rules, which only relabel classified predictions.
     undecided = _undecided_reasons(flows, decided)
@@ -293,7 +295,10 @@ def _apply_alert_rules(source: str, flows: list[dict], decided: dict[str, Shadow
          lambda flow: is_lone_unanswered_syn(flow["features_v2"])),
         (settings.suppress_refused_attempts, REFUSED_RULE_ID, "lone refused attempt",
          lambda flow: is_lone_refused_attempt(flow["features_v2"])),
-        (settings.suppress_authenticated_ssh, SSH_AUTH_RULE_ID, "successful SSH login", is_authenticated_ssh),
+        (settings.suppress_authenticated_ssh, SSH_AUTH_RULE_ID, "successful SSH login",
+         # Never clear the login that ends a guessing run; _apply_ssh_guessing raises it instead.
+         lambda flow: is_authenticated_ssh(flow)
+         and ssh_guessing_rule(flow, settings.ssh_failed_auth_threshold) is None),
     ) if enabled == "true"]
     if not rules or not decided:
         return {}
@@ -311,6 +316,28 @@ def _apply_alert_rules(source: str, flows: list[dict], decided: dict[str, Shadow
                                prediction.confidence, description, flow["flow_id"], source)
                 break
     return suppressed
+
+
+def _apply_ssh_guessing(source: str, flows: list[dict], decided: dict[str, ShadowPrediction]) -> dict[str, str]:
+    """Store repeated failed SSH logins, and the success that ends them, as BRUTE_FORCE, in place; return the
+    rule ID for each flow changed (alert_rules.ssh_guessing_rule).
+
+    Only flows v2 judged (classified) are changed, so the stored row keeps a model_id. The rule's label is not the
+    model's, so the confidence is 1.0, as for the other rule-made labels of a fixed signal.
+    """
+    raised = {}
+    for flow in flows:
+        prediction = decided.get(flow["flow_id"])
+        rule_id = ssh_guessing_rule(flow, settings.ssh_failed_auth_threshold)
+        if (rule_id is None or prediction is None or prediction.validation_status != "classified"
+                or prediction.predicted_label == "BRUTE_FORCE"):
+            continue
+        decided[flow["flow_id"]] = replace(prediction, predicted_label="BRUTE_FORCE", confidence=1.0)
+        raised[flow["flow_id"]] = rule_id
+        logger.warning("Raised BRUTE_FORCE over %s (%.3f) on %d failed SSH logins from the source, %s from %s",
+                       prediction.predicted_label, prediction.confidence, flow["ssh_failed_logins_from_source"],
+                       flow["flow_id"], source)
+    return raised
 
 
 def _validate_routine_icmpv6(flows: list[dict], decided: dict[str, ShadowPrediction]) -> set[str]:
