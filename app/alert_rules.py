@@ -108,14 +108,37 @@ def is_lone_refused_attempt(features: Mapping[str, float]) -> bool:
 # ~96,000 guessing sessions in the training data, and on 139 of 140 live sessions (the 140th was a real failed
 # login, which still alerts).
 #
-# Accepted blind spot: a successful login is never an alert by itself, including the one that ends a guessing
-# run; the failed guesses before it still alert. Logins with stolen credentials were never detectable here.
+# A successful login is not cleared when the sensor saw enough failed logins from its source just before it: that
+# is the guessed password (ssh_guessing_rule below). Logins with stolen credentials were never detectable here.
 SSH_AUTH_RULE_ID = "ssh-auth-rule"
 
 
 def is_authenticated_ssh(flow: Mapping) -> bool:
     """True for a flow the sensor marked as a successful SSH login (see the comment above)."""
     return flow.get("ssh_auth_success") is True
+
+
+# SSH guessing on any port: the only rule that raises an alert instead of clearing one. The model ties
+# BRUTE_FORCE to port 22 (all its training rows are there): on the baseline-v3 reserved drill, with sshd on
+# 2222, baseline-v2 and the v3 candidate labeled all 370 guessing connections BENIGN. Zeek identifies SSH by
+# protocol and recorded auth_success false for every one of them (and for all 368 on port 22 in the S1 drill),
+# while the live development windows 2026-11-20..12-07 had no failed SSH login at all. The sensor counts failed
+# logins per source over its trailing window (sensor/ssh_auth.py); from `threshold` of them on, a failed login
+# is stored as BRUTE_FORCE whatever the model said, and a successful login after that many failures (the
+# guessed password) is BRUTE_FORCE too instead of being cleared by the ssh-auth rule.
+#
+# Accepted blind spots: the first threshold-1 failures of a run are left to the model, guessing slower than
+# threshold per window from one source is not raised, and a distributed guess (one try per source) is not either.
+SSH_FAILED_AUTH_RULE_ID = "ssh-failed-auth-rule"
+SSH_GUESS_SUCCESS_RULE_ID = "ssh-guess-success-rule"
+
+
+def ssh_guessing_rule(flow: Mapping, threshold: int) -> str | None:
+    """The rule ID that makes this flow BRUTE_FORCE, or None (see the comment above). threshold 0 is off."""
+    failures = flow.get("ssh_failed_logins_from_source")
+    if threshold <= 0 or isinstance(failures, bool) or not isinstance(failures, int) or failures < threshold:
+        return None
+    return SSH_GUESS_SUCCESS_RULE_ID if flow.get("ssh_auth_success") is True else SSH_FAILED_AUTH_RULE_ID
 
 
 # Routine ICMPv6: IPv6 neighbor discovery, multicast listener reports, pings and error messages are ~10 % of live

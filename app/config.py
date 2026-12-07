@@ -48,6 +48,10 @@ class Settings:
     # Relabel attack labels on connections whose SSH login Zeek saw succeed BENIGN instead of alerting
     # (app/alert_rules.py is_authenticated_ssh; the sensor sends the flag when NIDS_SSH_LOG_PATH is set).
     suppress_authenticated_ssh: str = os.getenv("NIDS_SUPPRESS_AUTHENTICATED_SSH", "true").strip().lower()
+    # Store a failed SSH login as BRUTE_FORCE once its source has this many failed logins in the sensor's window,
+    # on any port, and do not clear a successful login that follows that many failures (app/alert_rules.py
+    # ssh_guessing_rule). 0 turns it off.
+    ssh_failed_auth_threshold: int = int(os.getenv("NIDS_SSH_FAILED_AUTH_THRESHOLD", "3"))
     # Store routine ICMPv6 (neighbor discovery, MLD, pings, errors at normal volume) as BENIGN
     # instead of unvalidated (app/alert_rules.py is_routine_icmpv6).
     validate_routine_icmpv6: str = os.getenv("NIDS_VALIDATE_ROUTINE_ICMPV6", "true").strip().lower()
@@ -66,6 +70,8 @@ class Settings:
             raise ValueError("NIDS_SUPPRESS_REFUSED_ATTEMPTS must be 'true' or 'false'.")
         if self.suppress_authenticated_ssh not in ("true", "false"):
             raise ValueError("NIDS_SUPPRESS_AUTHENTICATED_SSH must be 'true' or 'false'.")
+        if not 0 <= self.ssh_failed_auth_threshold <= 1_000_000:
+            raise ValueError("NIDS_SSH_FAILED_AUTH_THRESHOLD must be between 0 (off) and 1000000.")
         if self.validate_routine_icmpv6 not in ("true", "false"):
             raise ValueError("NIDS_VALIDATE_ROUTINE_ICMPV6 must be 'true' or 'false'.")
         if self.botnet_alerts not in ("unvalidated", "alert"):
